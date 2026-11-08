@@ -40,7 +40,7 @@ Sdists are on
 [GitHub Releases](https://github.com/chenshih1/pydramsim3/releases):
 
 ```bash
-pip install pydramsim3-0.5.0.tar.gz
+pip install pydramsim3-0.5.1.tar.gz
 ```
 
 Release builds use LTO and link DRAMsim3 statically.  CI is Linux; any

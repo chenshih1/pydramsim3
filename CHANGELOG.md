@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-09
+
 ### Fixed
 
 - `Memory.replay` no longer livelocks when `submit` fails for reasons other
@@ -18,8 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `park`.  `replay` only credit-waits when the cap is actually full, so a
   DRAM-queue or R→W reject cannot over-drain via
   `advance_until_in_flight_below`.
+- `run_trace` uses the same `tryAdmitLocked` path, so it also waits for
+  outstanding-cap credit instead of spinning when the window is full.
 - `Memory.reset_stats` clears the `get_stats(refresh=False)` snapshot so
   the next read flushes the new stats epoch.
+
+### Changed
+
+- CMake `install()` ships `memory.py` and `tracker.py` alongside the
+  extension (a standalone `cmake --install` previously omitted them).
+- Drop leftover `[tool.cibuildwheel]` metadata; releases remain sdist-only.
 
 ## [0.5.0] - 2026-08-26
 

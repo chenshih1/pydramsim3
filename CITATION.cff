@@ -11,8 +11,8 @@ authors:
   - family-names: Chen
     given-names: Shi
     email: chenshi8603@163.com
-version: "0.5.0"
-date-released: "2026-08-26"
+version: "0.5.1"
+date-released: "2026-11-09"
 license: MIT
 keywords:
   - DRAM

@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| 0.4.x   | Yes |
+| 0.5.x   | Yes |
+| 0.4.x   | Frozen (pre-rename DES host; tag `v0.4.4`) |
 | 0.3.x   | Frozen (`MemoryController` line, branch `0.3.0`) |
 | < 0.3   | No |
 
