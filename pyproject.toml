@@ -7,7 +7,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "pydramsim3"
-version = "0.5.0"
+version = "0.5.1"
 description = "Event-driven Python host for DRAMsim3 (cycle-accurate DRAM in C++)"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -57,14 +57,7 @@ sdist.include = ["third_party/dramsim3"]
 logging.level = "WARNING"
 
 [project.optional-dependencies]
-test = ["pytest >= 7.0", "pytest-cov >= 4.0", "ruff >= 0.6"]
-
-[tool.cibuildwheel]
-build = "cp38-* cp39-* cp310-* cp311-* cp312-* cp313-*"
-# manylinux2014 images are EOL (CentOS 7); use manylinux_2_28.
-manylinux-x86_64-image = "manylinux_2_28"
-manylinux-aarch64-image = "manylinux_2_28"
-test-command = "python -c \"import pydramsim3; print(pydramsim3.__version__)\""
+test = ["pytest >= 7.0", "pytest-cov >= 4.0", "ruff >= 0.6", "mypy"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

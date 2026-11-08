@@ -25,7 +25,7 @@ __all__ = [
     "resolve_config",
 ]
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 
 def configs_dir() -> Path:

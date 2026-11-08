@@ -132,7 +132,9 @@ target_include_directories(dramsim3_static PUBLIC
     "${DRAMSIM3_DIR}/ext/fmt/include"
 )
 target_compile_definitions(dramsim3_static PUBLIC FMT_HEADER_ONLY=1)
-target_compile_options(dramsim3_static PRIVATE -Wall)
+if(NOT MSVC)
+    target_compile_options(dramsim3_static PRIVATE -Wall)
+endif()
 target_link_libraries(dramsim3_static PUBLIC inih format)
 set_target_properties(dramsim3_static PROPERTIES
     CXX_STANDARD 11
@@ -219,6 +221,8 @@ install(TARGETS _dramsim3
 install(
     FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/src/pydramsim3/__init__.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/pydramsim3/memory.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/pydramsim3/tracker.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/pydramsim3/_dramsim3.pyi"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/pydramsim3/py.typed"
     DESTINATION .
