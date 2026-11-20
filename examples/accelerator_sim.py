@@ -68,7 +68,7 @@ def run_simulation() -> None:
 
         for addr, is_write in trace:
             mem.submit(addr, is_write)
-        evs = mem.drain()
+        evs = (mem.advance(mem.idle()), mem.take_events())[1]
         reads = [e.latency for e in evs if not e.is_write]
         writes = [e.latency for e in evs if e.is_write]
 

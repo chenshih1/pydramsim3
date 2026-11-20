@@ -1,25 +1,32 @@
 #include "sim_engine.hpp"
 
 #include "configuration.h"
+#include "dramsim_guard.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
 
 SimEngine::SimEngine(const std::string& config_file,
                      const std::string& working_dir, bool collect_events)
-    : dramsim_(dramsim3::GetMemorySystem(
-          config_file, working_dir,
-          [this](uint64_t addr) { onReadComplete(addr); },
-          [this](uint64_t addr) { onWriteComplete(addr); })),
-      collect_events_(collect_events),
+    : collect_events_(collect_events),
       clock_period_(0.0),
       queue_size_(0),
-      burst_size_(0) {
+      burst_size_(0),
+      burst_cycle_(0) {
+  // Configure inside the fatal-exit guard: a malformed .ini makes upstream
+  // call std::exit, which would kill the Python host process.
+  pydramsim3::GuardedCall("DRAMsim3 config", [&]() {
+    dramsim_.reset(dramsim3::GetMemorySystem(
+        config_file, working_dir,
+        [this](uint64_t addr) { onReadComplete(addr); },
+        [this](uint64_t addr) { onWriteComplete(addr); }));
+  });
   if (!dramsim_) {
     throw std::runtime_error("Failed to create DRAMsim3 MemorySystem");
   }
@@ -45,7 +52,8 @@ SimEngine::SimEngine(const std::string& config_file,
 
   // Channel map from the same .ini DRAMsim3 already parsed.  A second
   // Config only reads mapping fields; it does not tick or write stats.
-  {
+  // Also guarded: Config's constructor can exit on a bad field.
+  pydramsim3::GuardedCall("DRAMsim3 config", [&]() {
     dramsim3::Config cfg(config_file, working_dir);
     num_channels_ = cfg.channels;
     shift_bits_ = cfg.shift_bits;
@@ -57,12 +65,17 @@ SimEngine::SimEngine(const std::string& config_file,
     }
     memory_size_ = static_cast<uint64_t>(cfg.channels) *
                    static_cast<uint64_t>(cfg.channel_size) * (1ULL << 20);
-  }
+    burst_cycle_ = cfg.burst_cycle < 0
+                       ? 0
+                       : static_cast<unsigned int>(cfg.burst_cycle);
+  });
   if (num_channels_ <= 0) {
     throw std::runtime_error("Failed to read DRAM channel count");
   }
   num_buckets_ = num_channels_ * 2;
   frontend_queues_.assign(static_cast<size_t>(num_buckets_), {});
+  frontend_pos_.assign(static_cast<size_t>(num_buckets_), -1);
+  frontend_active_.reserve(static_cast<size_t>(num_buckets_));
 }
 
 bool SimEngine::tryAdmit(uint64_t addr, bool is_write, uint64_t tag) {
@@ -84,7 +97,10 @@ bool SimEngine::admitLocked(uint64_t addr, bool is_write, uint64_t tag,
   if (is_write && readOutstandingLocked(addr)) {
     return false;
   }
-  if (!dramsim_->AddTransaction(addr, is_write)) {
+  bool accepted = false;
+  pydramsim3::RunGuarded([&]() { accepted = dramsim_->AddTransaction(addr, is_write); },
+                         nullptr);
+  if (!accepted) {
     return false;
   }
   if (is_write) {
@@ -118,7 +134,7 @@ uint64_t SimEngine::tick(uint64_t cycles) {
   std::lock_guard<std::mutex> lock(mutex_);
   AdvanceSpec spec;
   spec.max_ticks = cycles;
-  return advanceLocked(spec);
+  return guardedAdvance(spec);
 }
 
 void SimEngine::tickOnceLocked() {
@@ -130,6 +146,19 @@ void SimEngine::tickOnceLocked() {
   if (frontend_count_ > 0) {
     drainFrontendLocked();
   }
+}
+
+// Wraps one long-running run of ClockTicks.  Placed at the public entry
+// points so the per-tick path stays free of guard overhead.
+uint64_t SimEngine::guardedAdvance(const AdvanceSpec& spec) {
+  uint64_t n = 0;
+  std::string reason;
+  const bool ok = pydramsim3::RunGuarded(
+      [&]() { n = advanceLocked(spec); }, &reason);
+  if (!ok) {
+    throw std::runtime_error("DRAMsim3 simulation: " + reason);
+  }
+  return n;
 }
 
 int SimEngine::channelOfLocked(uint64_t addr) const {
@@ -144,9 +173,31 @@ int SimEngine::bucketOf(uint64_t addr, bool is_write) const {
   return ch * 2 + (is_write ? 1 : 0);
 }
 
+void SimEngine::addActiveLocked(uint32_t bucket) {
+  if (frontend_pos_[bucket] >= 0) {
+    return;
+  }
+  frontend_pos_[bucket] = static_cast<int>(frontend_active_.size());
+  frontend_active_.push_back(bucket);
+}
+
+void SimEngine::removeActiveLocked(uint32_t bucket) {
+  const int pos = frontend_pos_[bucket];
+  if (pos < 0) {
+    return;
+  }
+  const uint32_t last = frontend_active_.back();
+  frontend_active_[static_cast<size_t>(pos)] = last;
+  frontend_pos_[last] = pos;
+  frontend_active_.pop_back();
+  frontend_pos_[bucket] = -1;
+}
+
 void SimEngine::pushFrontendLocked(uint64_t addr, bool is_write, uint64_t tag) {
-  frontend_queues_[static_cast<size_t>(bucketOf(addr, is_write))].push_back(
-      PendingTransaction{addr, is_write, tag, cycle_, park_seq_++});
+  const int bucket = bucketOf(addr, is_write);
+  auto& q = frontend_queues_[static_cast<size_t>(bucket)];
+  q.push_back(PendingTransaction{addr, is_write, tag, cycle_, park_seq_++});
+  addActiveLocked(static_cast<uint32_t>(bucket));
   ++frontend_count_;
 }
 
@@ -186,6 +237,36 @@ uint64_t SimEngine::parkRange(uint64_t addr, uint64_t count, uint64_t stride,
   return parked;
 }
 
+uint64_t SimEngine::parkBatch(const uint64_t* addrs, const bool* writes,
+                              const uint64_t* tags, size_t count) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  uint64_t parked = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (atCapLocked()) {
+      break;
+    }
+    pushFrontendLocked(addrs[i], writes[i] != 0, tags ? tags[i] : 0);
+    ++parked;
+  }
+  if (parked > 0) {
+    drainFrontendLocked();
+  }
+  return parked;
+}
+
+uint64_t SimEngine::admitBatch(const uint64_t* addrs, const bool* writes,
+                               const uint64_t* tags, size_t count) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  uint64_t admitted = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (!tryAdmitLocked(addrs[i], writes[i] != 0, tags ? tags[i] : 0)) {
+      break;
+    }
+    ++admitted;
+  }
+  return admitted;
+}
+
 void SimEngine::setOutstandingCap(uint64_t cap) {
   std::lock_guard<std::mutex> lock(mutex_);
   outstanding_cap_ = cap;
@@ -222,8 +303,11 @@ uint64_t SimEngine::frontendBlockedWrites() const {
 
 uint64_t SimEngine::frontendBlockedWritesLocked() const {
   uint64_t n = 0;
-  for (int i = 1; i < num_buckets_; i += 2) {
-    for (const PendingTransaction& t : frontend_queues_[static_cast<size_t>(i)]) {
+  for (uint32_t bucket : frontend_active_) {
+    if ((bucket % 2) == 0) {
+      continue;
+    }
+    for (const PendingTransaction& t : frontend_queues_[bucket]) {
       if (readOutstandingLocked(t.addr)) {
         ++n;
       }
@@ -236,30 +320,27 @@ void SimEngine::drainFrontendLocked() {
   if (frontend_count_ == 0) {
     return;
   }
-  const int n = num_buckets_;
-  for (;;) {
+  while (!frontend_active_.empty()) {
     int best = -1;
     std::size_t best_idx = 0;
     uint64_t best_seq = ~uint64_t{0};
-    for (int i = 0; i < n; ++i) {
-      auto& q = frontend_queues_[static_cast<size_t>(i)];
-      if (q.empty()) {
-        continue;
-      }
-      const bool write_bucket = (i % 2) == 1;
+    // Iterate only non-empty buckets: scanning every (channel, R/W) queue
+    // on each tick was quadratic on many-channel parts (HMC has 32).
+    for (uint32_t bucket : frontend_active_) {
+      auto& q = frontend_queues_[bucket];
+      const bool write_bucket = (bucket % 2) == 1;
       std::size_t idx = 0;
       for (const PendingTransaction& t : q) {
         if (t.seq >= best_seq) {
-          if (!write_bucket) {
-            break;
-          }
-          ++idx;
-          continue;
+          // Entries are appended in seq order, so this and every later
+          // entry lose to the current best.  Writes keep scanning only
+          // to skip R→W-held heads, which cannot improve best_seq.
+          break;
         }
         if (t.is_write && readOutstandingLocked(t.addr)) {
-          // Skip only the aliasing write; later writes on this channel
-          // may still enter DRAMsim3 (avoids HOL-stalling the write
-          // queue behind a DRAMSim3 R→W deadlock).
+          // DRAMsim3 deadlocks if the write buffer fills while its head
+          // matches an in-flight read.  Hold only that write; later
+          // writes on this channel may still enter.
           if (!write_bucket) {
             break;
           }
@@ -269,7 +350,7 @@ void SimEngine::drainFrontendLocked() {
         if (!dramsim_->WillAcceptTransaction(t.addr, t.is_write)) {
           break;
         }
-        best = i;
+        best = static_cast<int>(bucket);
         best_idx = idx;
         best_seq = t.seq;
         break;
@@ -287,6 +368,9 @@ void SimEngine::drainFrontendLocked() {
     }
     q.erase(it);
     --frontend_count_;
+    if (q.empty()) {
+      removeActiveLocked(static_cast<uint32_t>(best));
+    }
   }
 }
 
@@ -296,30 +380,84 @@ uint64_t SimEngine::inFlightLocked() const {
 
 uint64_t SimEngine::runTrace(const uint64_t* addrs, const bool* writes,
                              size_t count, uint64_t gap_cycles,
-                             uint64_t max_drain_cycles) {
+                             uint64_t max_drain_cycles, bool use_frontend,
+                             const uint64_t* tags) {
   std::lock_guard<std::mutex> lock(mutex_);
+  // The whole trace runs under one guard: a fatal exit inside DRAMsim3
+  // becomes a Python exception instead of killing the interpreter.
+  uint64_t elapsed = 0;
+  std::string reason;
+  const bool ok = pydramsim3::RunGuarded(
+      [&]() {
+        elapsed = runTraceLocked(addrs, writes, count, gap_cycles,
+                                 max_drain_cycles, use_frontend, tags);
+      },
+      &reason);
+  if (!ok) {
+    throw std::runtime_error("DRAMsim3 run_trace: " + reason);
+  }
+  return elapsed;
+}
+
+uint64_t SimEngine::runTraceLocked(const uint64_t* addrs, const bool* writes,
+                                   size_t count, uint64_t gap_cycles,
+                                   uint64_t max_drain_cycles, bool use_frontend,
+                                   const uint64_t* tags) {
+  if (collect_events_) {
+    events_.reserve(events_.size() + count);
+  }
   const uint64_t start = cycle_;
-  for (size_t i = 0; i < count; ++i) {
-    const uint64_t addr = addrs[i];
-    const bool is_write = writes[i] != 0;
-    uint64_t stall = 0;
-    while (!tryAdmitLocked(addr, is_write, 0)) {
-      // Backpressure: tick until DRAMsim3 accepts this exact transaction.
-      if (stall >= 10000000ULL) {
-        throw std::runtime_error(
-            "run_trace: backpressure not cleared after 10000000 cycles");
+  // max_drain_cycles==0 means "do not drain" (stall budget stays 10M).
+  const uint64_t stall_limit =
+      max_drain_cycles == 0 ? 10000000ULL : max_drain_cycles;
+  auto tag_at = [tags](size_t i) { return tags ? tags[i] : 0; };
+  if (use_frontend) {
+    // Park the stream, then drain.  One drainFrontend at the end (or
+    // after each gap) matches N park() calls at this clock: seq order
+    // is preserved and HOL bypass still applies.
+    for (size_t i = 0; i < count; ++i) {
+      uint64_t stall = 0;
+      while (atCapLocked()) {
+        if (stall >= stall_limit) {
+          throw std::runtime_error(
+              "run_trace: outstanding_cap not cleared after stall limit");
+        }
+        tickOnceLocked();
+        ++stall;
       }
-      tickOnceLocked();
-      ++stall;
+      pushFrontendLocked(addrs[i], writes[i] != 0, tag_at(i));
+      if (gap_cycles > 0) {
+        drainFrontendLocked();
+        for (uint64_t g = 0; g < gap_cycles; ++g) {
+          tickOnceLocked();
+        }
+      }
     }
-    for (uint64_t g = 0; g < gap_cycles; ++g) {
-      tickOnceLocked();
+    drainFrontendLocked();
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      const uint64_t addr = addrs[i];
+      const bool is_write = writes[i] != 0;
+      uint64_t stall = 0;
+      while (!tryAdmitLocked(addr, is_write, tag_at(i))) {
+        // In-order: tick until THIS address is accepted.  A later
+        // burst to a free channel is not issued first (native trace).
+        if (stall >= stall_limit) {
+          throw std::runtime_error(
+              "run_trace: backpressure not cleared after stall limit");
+        }
+        tickOnceLocked();
+        ++stall;
+      }
+      for (uint64_t g = 0; g < gap_cycles; ++g) {
+        tickOnceLocked();
+      }
     }
   }
   AdvanceSpec tail;
   tail.max_ticks = max_drain_cycles;
   tail.stop_if_idle = true;
-  advanceLocked(tail);
+  guardedAdvance(tail);
   return cycle_ - start;
 }
 
@@ -331,7 +469,7 @@ uint64_t SimEngine::advanceUntilAccept(uint64_t addr, bool is_write,
   spec.stop_on_accept = true;
   spec.accept_addr = addr;
   spec.accept_write = is_write;
-  return advanceLocked(spec);
+  return guardedAdvance(spec);
 }
 
 uint64_t SimEngine::advanceUntilCompletion(uint64_t max_cycles) {
@@ -340,7 +478,7 @@ uint64_t SimEngine::advanceUntilCompletion(uint64_t max_cycles) {
   spec.max_ticks = max_cycles;
   spec.stop_if_idle = true;
   spec.stop_on_completion = true;
-  return advanceLocked(spec);
+  return guardedAdvance(spec);
 }
 
 uint64_t SimEngine::advanceTo(uint64_t target_cycle, bool stop_on_completion) {
@@ -349,7 +487,7 @@ uint64_t SimEngine::advanceTo(uint64_t target_cycle, bool stop_on_completion) {
   spec.has_target = true;
   spec.target_cycle = target_cycle;
   spec.stop_on_completion = stop_on_completion;
-  return advanceLocked(spec);
+  return guardedAdvance(spec);
 }
 
 void SimEngine::setTagQuota(uint64_t tag, uint64_t remaining) {
@@ -427,7 +565,7 @@ uint64_t SimEngine::advanceUntil(uint64_t target_cycle, bool stop_on_tag_done,
     spec.has_target = true;
     spec.target_cycle = target_cycle;
   }
-  return advanceLocked(spec);
+  return guardedAdvance(spec);
 }
 
 uint64_t SimEngine::advanceBy(uint64_t cycles, bool stop_on_tag_done) {
@@ -446,12 +584,25 @@ uint64_t SimEngine::advanceBy(uint64_t cycles, bool stop_on_tag_done) {
     spec.target_cycle = target;
     spec.has_target = true;
   }
-  return advanceLocked(spec);
+  return guardedAdvance(spec);
 }
 
 uint64_t SimEngine::frontendSize() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return frontend_count_;
+}
+
+std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+           uint64_t>
+SimEngine::snapshot() const {
+  // One lock for all seven counters: the same data fetched through the
+  // individual accessors costs six extra Python->C++ round trips and can
+  // observe a torn state.
+  std::lock_guard<std::mutex> lock(mutex_);
+  return std::make_tuple(cycle_, inFlightLocked(), frontend_count_,
+                         num_outstanding_reads_, num_outstanding_writes_,
+                         unmatched_callbacks_,
+                         frontendBlockedWritesLocked());
 }
 
 uint64_t SimEngine::inFlight() const {
@@ -466,7 +617,7 @@ uint64_t SimEngine::advanceUntilInFlightBelow(uint64_t cap, uint64_t max_cycles)
   spec.stop_if_idle = true;
   spec.stop_on_in_flight_below = true;
   spec.in_flight_below = cap;
-  return advanceLocked(spec);
+  return guardedAdvance(spec);
 }
 
 uint64_t SimEngine::drain(uint64_t max_cycles) {
@@ -474,7 +625,7 @@ uint64_t SimEngine::drain(uint64_t max_cycles) {
   AdvanceSpec spec;
   spec.max_ticks = max_cycles;
   spec.stop_if_idle = true;
-  return advanceLocked(spec);
+  return guardedAdvance(spec);
 }
 
 void SimEngine::setCollect(bool collect) {
@@ -483,6 +634,11 @@ void SimEngine::setCollect(bool collect) {
   if (!collect) {
     events_.clear();
   }
+}
+
+void SimEngine::clearCompletions() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  events_.clear();
 }
 
 std::tuple<std::vector<uint64_t>, std::vector<uint64_t>,
@@ -577,14 +733,16 @@ unsigned int SimEngine::queueSize() const { return queue_size_; }
 
 unsigned int SimEngine::burstSize() const { return burst_size_; }
 
+unsigned int SimEngine::burstCycle() const { return burst_cycle_; }
+
 void SimEngine::printStats() {
   std::lock_guard<std::mutex> lock(mutex_);
-  dramsim_->PrintStats();
+  pydramsim3::GuardedCall("DRAMsim3 print_stats", [&]() { dramsim_->PrintStats(); });
 }
 
 void SimEngine::resetStats() {
   std::lock_guard<std::mutex> lock(mutex_);
-  dramsim_->ResetStats();
+  pydramsim3::GuardedCall("DRAMsim3 reset_stats", [&]() { dramsim_->ResetStats(); });
 }
 
 void SimEngine::onReadComplete(uint64_t addr) {
