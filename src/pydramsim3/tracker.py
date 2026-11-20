@@ -93,7 +93,8 @@ class LatencyTracker:
         mem = Memory.from_config("DDR4_8Gb_x8_2400")
         for addr, is_write in trace:
             mem.submit(addr, is_write)
-        tracker.add(mem.drain())
+        mem.advance(mem.idle())          # drain
+        tracker.add(mem.take_events())
 
         print(tracker.read_stats.avg)
         print(tracker.read_stats.p99)

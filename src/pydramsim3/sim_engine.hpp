@@ -46,8 +46,16 @@ class SimEngine {
   // stalled cycles per transaction), insert gap_cycles idle cycles after
   // each transaction, then drain remaining completions for up to
   // max_drain_cycles.  Returns the total number of cycles elapsed.
+  //
+  // use_frontend parks the whole stream (HOL bypass across channels),
+  // matching Memory.replay with frontend_queue=True.  tags may be null
+  // (every burst tagged 0).
   uint64_t runTrace(const uint64_t* addrs, const bool* writes, size_t count,
-                    uint64_t gap_cycles, uint64_t max_drain_cycles);
+                    uint64_t gap_cycles, uint64_t max_drain_cycles,
+                    bool use_frontend, const uint64_t* tags);
+  uint64_t runTraceLocked(const uint64_t* addrs, const bool* writes, size_t count,
+                          uint64_t gap_cycles, uint64_t max_drain_cycles,
+                          bool use_frontend, const uint64_t* tags);
 
   // Tick until the next tryAdmit(addr, is_write) would succeed
   // (no write aliasing an in-flight read, and DRAMsim3
@@ -107,6 +115,29 @@ class SimEngine {
   uint64_t parkRange(uint64_t addr, uint64_t count, uint64_t stride,
                      bool is_write, uint64_t tag);
 
+  // Park an inhomogeneous batch of bursts (addrs[i], writes[i], tags[i])
+  // then drain once.  Same admission order as that many park() calls
+  // with no ClockTick in between, including per-channel HOL bypass.
+  // Returns how many were parked; stops early when outstanding_cap is
+  // reached (the un-parked tail is NOT consumed, so the caller can retry
+  // the remainder after earning credit).
+  uint64_t parkBatch(const uint64_t* addrs, const bool* writes,
+                     const uint64_t* tags, size_t count);
+
+  // Park an inhomogeneous batch with no frontend: admit directly while
+  // the controller (and outstanding_cap) accepts, stop at the first
+  // rejection.  Returns how many bursts were admitted.
+  uint64_t admitBatch(const uint64_t* addrs, const bool* writes,
+                      const uint64_t* tags, size_t count);
+
+  // All occupancy counters under one mutex acquisition.
+  // Returns (cycle, in_flight, frontend, outstanding_reads,
+  //          outstanding_writes, unmatched_callbacks,
+  //          frontend_blocked_writes).
+  std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+             uint64_t>
+  snapshot() const;
+
   // Finite in-flight window (DRAMsim3 outstanding + frontend).  0 means
   // unbounded parking.  Does not change per-channel HOL bypass of
   // requests already queued.
@@ -134,6 +165,7 @@ class SimEngine {
 
   // Toggle completion-event collection.  Disabling clears pending events.
   void setCollect(bool collect);
+  void clearCompletions();
 
   // Retrieve and clear collected completions.
   // takeCompletions: all events in callback order
@@ -166,6 +198,7 @@ class SimEngine {
   double clockPeriod() const;
   unsigned int queueSize() const;
   unsigned int burstSize() const;
+  unsigned int burstCycle() const;
 
   void printStats();
   void resetStats();
@@ -207,6 +240,8 @@ class SimEngine {
   bool parkLocked(uint64_t addr, bool is_write, uint64_t tag);
   bool atCapLocked() const;
   void pushFrontendLocked(uint64_t addr, bool is_write, uint64_t tag);
+  void addActiveLocked(uint32_t bucket);
+  void removeActiveLocked(uint32_t bucket);
   int bucketOf(uint64_t addr, bool is_write) const;
   int channelOfLocked(uint64_t addr) const;
   // Move parked frontend transactions into DRAMsim3.  Per-channel
@@ -234,6 +269,8 @@ class SimEngine {
     bool reset_tag_done = false;
   };
   uint64_t advanceLocked(const AdvanceSpec& spec);
+  // advanceLocked with DRAMsim3's fatal exits converted to exceptions.
+  uint64_t guardedAdvance(const AdvanceSpec& spec);
   void noteTagLocked(uint64_t tag);
   uint64_t frontendBlockedWritesLocked() const;
 
@@ -265,6 +302,10 @@ class SimEngine {
   // is per-channel and per-direction, so a full scan of a global deque
   // is equivalent to trying these heads in park-seq order.
   std::vector<std::deque<PendingTransaction>> frontend_queues_;
+  // Non-empty buckets, so a tick does not scan every (channel, R/W) queue.
+  // frontend_pos_[b] is b's index in frontend_active_ (-1 when empty).
+  std::vector<uint32_t> frontend_active_;
+  std::vector<int> frontend_pos_;
   uint64_t frontend_count_ = 0;
   uint64_t park_seq_ = 0;
   int num_channels_ = 0;
@@ -279,6 +320,7 @@ class SimEngine {
   double clock_period_;
   unsigned int queue_size_;
   unsigned int burst_size_;
+  unsigned int burst_cycle_;
   uint64_t outstanding_cap_ = 0;
 
   mutable std::mutex mutex_;

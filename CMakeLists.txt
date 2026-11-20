@@ -195,6 +195,7 @@ set(SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/pydramsim3")
 set(SOURCES
     "${SRC_DIR}/_dramsim3.cpp"
     "${SRC_DIR}/sim_engine.cpp"
+    "${SRC_DIR}/dramsim_guard.cpp"
 )
 
 pybind11_add_module(_dramsim3 MODULE ${SOURCES})
@@ -207,6 +208,18 @@ target_include_directories(_dramsim3 PRIVATE
 )
 
 target_link_libraries(_dramsim3 PRIVATE dramsim3_static)
+
+# DRAMsim3 calls std::exit() on bad configs and internal invariant
+# violations.  Inside a Python extension that kills the host interpreter, so
+# redirect those symbols to dramsim_guard.cpp, which longjmps back and raises
+# instead.  The vendored sources are left untouched.
+if(NOT MSVC)
+    target_link_options(_dramsim3 PRIVATE
+        "-Wl,--wrap=exit"
+        "-Wl,--wrap=_exit"
+        "-Wl,--wrap=abort"
+    )
+endif()
 
 if(MSVC)
     target_compile_options(_dramsim3 PRIVATE /W4)

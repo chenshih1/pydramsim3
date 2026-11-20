@@ -7,6 +7,204 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-21
+
+The DES host surface is consolidated.  This release removes the parallel
+trace runners and the per-call aliases in favour of one typed `advance`
+plus explicit event collection, so a mis-specified step fails at the call
+site.  See the *Removed* section below before upgrading.
+
+### Added
+
+- `examples/gnn_layer_memory.py`: the DES host pattern from
+  gnnaccelsim / PipeGCN (cycle heap + tag-quota request completion +
+  finite outstanding window), self-contained and runnable.
+- `tests/test_gnnaccelsim_host.py`: that host contract as integration
+  tests, so the downstream consumer cannot silently break.
+- `docs/accelerator_integration.md`: how to drive `Memory` live from an
+  accelerator simulator (time-advance choice, `outstanding_cap`, batch
+  issue, stats/energy pitfalls, measured per-call costs).
+- `examples/hbm2_channels.py`: what actually limits HBM2 bandwidth
+  (linear traffic already spans all 8 channels; stride/random/single-channel
+  costs), plus why row-buffer reuse reports more than the pin bandwidth.
+- `examples/hbm1_vs_hbm2.py`: HBM1 and HBM2 side by side.  Same channel
+  map, half the tCK, so pin-bound patterns scale ~2x while
+  row-activate-bound ones stay at the same absolute GB/s.
+- `examples/burst_granularity.py`: per-burst access cost.  DRAM time is
+  identical for 64 B and 4 KiB requests; throughput depends only on how
+  many bursts are in flight, at the price of latency.
+- `examples/prefetch.py`: prefetch lookahead against a compute-bound tile
+  loop.  One tile of lookahead already recovers the row-activation stall;
+  deeper lookahead plateaus at the compute floor.
+- `examples/csr_arrays.py`: the three CSR/CSC arrays read the right way.
+  `ptr` is the only reusable one (two reads per row, 10.6% of the bytes,
+  10% of the time); `indices`/`data` are one-shot streams.
+- `tests/test_csr_arrays.py`: those roles as tests.
+- `examples/sparse_formats.py`: CSR / CSC / COO reads.  Padding short rows
+  to a burst boundary is *slower* than leaving the arrays contiguous --
+  adjacent short rows already share bursts.
+- `tests/test_sparse_formats.py`: that result plus the CSR/CSC symmetry and
+  the COO size/sequentiality trade-off.
+- `examples/prefetch_depth.py`: prefetch depth sweep for a PipeGCN-shaped
+  host.  Depth 1 -> 2 is the big win; past 8 rows the plateau is flat, so
+  a KB-sized byte budget already saturates.
+- `tests/test_prefetch.py`: the three prefetch semantics (in-flight
+  coalescing, no cache after retirement, window contention) plus the
+  lookahead/latency relation.
+- `tests/test_burst_semantics.py`: what one transaction covers.  Address
+  bits below ``burst_size`` are ignored by the decoder, the callback
+  echoes the submitted address, repeats of one address coalesce into a
+  single DRAM command, and sub-burst offsets do not (they cost a full
+  transaction each).
+- `tests/test_hbm2_patterns.py`: HBM2 access-pattern properties as tests.
+- `Memory.system_bandwidth()` sums every channel's DRAMsim3
+  `average_bandwidth` (GB/s).  `get_stats()["0"]` is one channel; HBM/HMC
+  stacks need the sum.  `host_bandwidth(n, cycles)` is the same formula
+  from the host clock (`n * burst_size / (cycles * tCK)`).
+- `Memory.peak_bandwidth` / `burst_cycle`: ideal saturated bus rate
+  `channels * burst_size / (burst_cycle * tCK)`.
+- `Memory.pull_arrays()`: buffered completions as numpy columns
+  `(addr, latency, tag, cycle, is_write)`, avoiding per-event objects.
+- `Memory.closed`; `close()` is idempotent and later calls raise a clear
+  `RuntimeError` instead of `AttributeError`.
+- `Memory.submit_batch(addrs, writes, tags=None)`: issue an inhomogeneous
+  batch in one C++ call (the interaction primitive for a co-simulating
+  accelerator).  Returns how many were accepted; a short count is a
+  resumable boundary at the credit window (frontend) or the first
+  DRAMsim3 rejection.  64 independent requests: ~16x fewer Python
+  round trips than `submit` per burst, identical cycle counts.
+- `Memory.run_trace(..., frontend_queue=True, tags=)` parks the numpy
+  stream in C++ (HOL bypass), matching `replay` with the frontend.
+
+### Removed
+
+- Constructor parameters `burst_size` and `check_bounds`.  `burst_size` was
+  an assertion, not a setting -- read `mem.burst_size` and compare it
+  yourself.  `check_bounds` traded a measured *0.9%* speedup for the risk of
+  silent address aliasing, so the bounds check is now unconditional.
+  Neither was used by gnnaccelsim or the examples.
+- `Memory.replay()` and `Memory.run_trace()`.  A static trace is a batch
+  that may need credit, so it uses the same primitives a live host uses:
+  `submit_trace(addrs, writes)` then `advance(idle())` then
+  `take_events()`.  Measured on 100k mixed transactions: 138 ktx/s for
+  `submit_trace` vs 108 ktx/s for the old `replay` (which was a thinner
+  wrapper over the same loop) — the removed API was slower *and* extra
+  surface.
+
+### Changed
+
+- `outstanding_cap` accepts a `Window` enum (`Window.HARDWARE`,
+  `Window.UNBOUNDED`) and validates its input.  `1.5` used to be truncated
+  to 1 and `True` to 1, both silently; unknown strings raised a bare
+  `invalid literal for int()`.  Strings (`"hw"`, `"unbounded"`) and ints
+  still work.
+- `Cycles.n` is now `Cycles.count` (the single letter was unreadable at
+  the construction site).
+- `submit_range` rejects a `bool` or `float` for `count`/`stride`.
+  `submit_range(addr, False, 64)` used to put `is_write` in the `count`
+  slot and return 0, which looked like a successful no-op.
+- Renamed for consistency: `get_stats()` is now `raw_stats()` (it is the
+  only accessor with a `get_` prefix, and it is easy to confuse with the
+  aggregated `stats()`); `take_event_arrays()` is now
+  `take_events_numpy()` (the singular/plural was mixed);
+  `next_time()` is now `next_event_cycle()` (it pairs with
+  `current_cycle` but does not predict future events, only reports the
+  earliest buffered one).
+- `run_trace(max_drain_cycles=...)` is now `run_trace(max_cycles=...)`,
+  matching `replay` and `advance`.  The old keyword is still accepted and
+  raises if both are given.
+- Added DES-side primitives: `Memory.step(cond)` returns
+  `(cycles, events)` in one call, and clock-domain helpers
+  `cycles_to_ns` / `ns_to_cycles`.
+- `docs/des_best_practice.md`, `examples/des_best_practice.py` and
+  `tests/test_des_best_practice.py`: the recommended DES host loop with
+  every claim backed by a measurement or an assertion -- why
+  `outstanding_cap="hw"` (an unbounded window allows more concurrency than
+  the hardware), when `wait()` is required (it returns the earliest
+  timestamp; `take_events()` returns the whole backlog), how to wait on a
+  rejected submit (credit vs accept), why `busy` is not "DRAM idle", and
+  why core-cycle conversion must keep the fractional remainder (per-cycle
+  truncation lost 19.6% over 1000 cycles).
+- Added `Memory.advance(cond, *, max_cycles)` with typed stop conditions
+  (`Cycles`, `Until`, `UntilIdle`, `UntilCompletion`, `UntilCredit`,
+  `UntilAccept`) and named constructors (`mem.cycles(...)`,
+  `mem.completion()`, ...).  This is the recommended way to move time:
+  a typo is an attribute error and a wrong argument type is a mypy error,
+  instead of a silent mis-run.  `tick` / `advance_by` /
+  `advance_until_completion` / `advance_until_in_flight_below` /
+  `advance_until_accept` remain as thin aliases and are verified
+  cycle-identical to the new form.
+- Added `Memory.take_events()`, an alias of `pull()` named to pair with
+  `advance()`.
+- Added `Memory.stats()` returning a `Stats` object: bandwidth summed over
+  every channel, `peak_bandwidth`, `utilization`, `energy_pj` (already
+  multiplied by tCK), `per_channel`, and `raw`.  This replaces the
+  `get_stats()["0"]` + manual-sum idiom that under-reports multi-channel
+  bandwidth by the channel count.
+- Deprecated `host_bandwidth()` (identical to `stats().bandwidth`),
+  `print_stats()` (use `stats()`, one flush per epoch), and
+  `num_outstanding` (differs from `in_flight` by the frontend depth:
+  32 vs 40 on a full DDR4 queue).  All three keep working with a
+  `DeprecationWarning`.
+- `system_bandwidth()` now delegates to `stats().bandwidth`; same value,
+  one implementation.
+- Event-loop `wait` / `advance_to(stop_on_completion=True)` deliver
+  every completion at the **earliest timestamp** and hold later ones, so
+  a DES host can react before time advances.  `advance_until` still
+  returns the whole window after a deadline/tag-done jump.  `pull` /
+  `drain` return the full buffer.
+- `Memory.replay` materializes the iterable and runs the C++ trace
+  driver instead of a per-burst Python loop.
+- The C++ extension class is private (`_SimEngine`); `Memory` is the only
+  user-facing API.  Bulk export no longer requires the engine:
+  `pull_arrays()` returns numpy columns.
+- `Memory.hardware_outstanding_cap` is now private (`_hardware_outstanding_cap`):
+  it is the formula behind `outstanding_cap="hw"`, not something a host
+  should call.
+- Removed `Memory.stats_txt_path`; the JSON snapshot (`stats_json_path`)
+  is the API.  DRAMsim3 still writes `dramsim3.txt` next to it.
+- `tick` / `wait` docstrings now state their equivalence to `advance_by` /
+  `advance_to`, and docs/accelerator_integration.md gained an API map
+  (which methods are aliases, which only look similar).
+
+### Performance
+
+- `debug_state` now issues one C++ call (`SimEngine.snapshot`) instead of
+  seven: 3.94 us -> 1.95 us per poll, and the counters are mutually
+  consistent (they used to be read under seven separate mutex
+  acquisitions, so a busy engine could report a torn state).  The engine
+  side alone is 0.36 us; the remaining cost is building the
+  `DebugState` tuple in Python.
+- Frontend drain iterates only non-empty (channel, R/W) queues and keeps
+  a dense bucket list.  A tick no longer scans all `2 * channels`
+  queues, which dominated multi-channel parts: HMC frontend went from
+  ~36 to ~121 ktx/s, HBM2 from ~140 to ~192 ktx/s (100k mixed, DDR4-class
+  single-channel is unchanged).
+
+### Fixed
+
+- `advance(until(t))` with an unreachable deadline ticked for real: a
+  mistyped `until(1 << 63)` would run for ~670k years (DRAMsim3 advances
+  ~440 ns per cycle) and looked like a hang.  Deadlines further than
+  10M cycles now raise `ValueError` immediately.
+- `cycles_to_ns` / `ns_to_cycles` / `to_core_cycles` / `from_core_cycles`
+  accepted negative input and returned negative values; a negative cycle
+  count wraps to a huge unsigned value inside the engine.  All four now
+  validate, and `ns_to_cycles` also rejects NaN.
+- `stats()` crashed with `TypeError` on an idle epoch: DRAMsim3 writes
+  `null` for calculated values when a channel had no traffic.  Treated
+  as zero.
+- Multi-channel bandwidth was easy to under-read by looking only at
+  channel `"0"` in `get_stats()`.  Use `stats()`.
+- `get_stats()` double-counted on repeated calls.  DRAMsim3 folds the
+  live epoch into its counters on every flush without clearing it, so
+  `num_reads_done` / `total_energy` grew 256 -> 512 -> 768 -> 1024.
+  The cache is now authoritative: one flush per epoch, `reset_stats()`
+  to start the next.
+- `Memory.completions()` stopped immediately when the engine was idle,
+  dropping events left buffered by `run_trace` or lockstep ticks.  It now
+  drains the buffer first and only then advances.
+
 ## [0.5.1] - 2026-11-09
 
 ### Fixed

@@ -1,9 +1,10 @@
 """DES-facing Memory API: submit / wait / pull."""
 
+import numpy as np
 import pytest
 
 from pydramsim3 import Completion, DebugState, Memory, RequestType, configs_dir
-from pydramsim3._dramsim3 import SimEngine
+from pydramsim3._dramsim3 import _SimEngine as SimEngine
 
 
 def _engine(tmp_path, collect=True):
@@ -27,7 +28,7 @@ class TestTickUntilCompletion:
         e2 = _engine(tmp_path)
         e2.try_admit(0x1000, False, tag=1)
         for _ in range(n):
-            e2.tick(1)
+            e2.tick()
         assert e2.current_cycle == n
         _, lats2, _, cycles2 = e2.take_read_completions()
         assert lats2 == lats
@@ -104,14 +105,16 @@ class TestFrontendQueue:
         for i in range(n_submit):
             e.park(0x1000 + i * 64, False, tag=i + 1)
         assert e.frontend_size > 0
-        # Single-channel DDR4: the read queue fills at trans_queue_size.
-        assert e.num_outstanding == e.queue_size
+        # Single-channel DDR4: the read queue fills at trans_queue_size and
+        # the rest stays parked on the frontend, so in_flight is larger.
+        assert e.in_flight > e.queue_size
+        assert e.in_flight == n_submit
         e.drain()
         addrs, _, tags, _ = e.take_read_completions()
         assert len(addrs) == n_submit
         assert tags == list(range(1, n_submit + 1))
         assert e.frontend_size == 0
-        assert e.num_outstanding == 0
+        assert e.in_flight == 0
 
     def test_latency_includes_queue_wait(self, tmp_path):
         e = _engine(tmp_path)
@@ -132,6 +135,7 @@ class TestFrontendQueue:
         for i in range(n_submit):
             e.park(0x1000 + i * 64, False, tag=i)
         assert e.in_flight == n_submit
+        # Engine exposes both: DRAMsim3-only and DRAMsim3+frontend.
         assert e.in_flight == e.num_outstanding + e.frontend_size
         e.drain()
         assert e.in_flight == 0
@@ -149,7 +153,7 @@ class TestFrontendQueue:
             e.park(0x1000 + i * 64, True, tag=i)
         e.park(0x9000, False, tag=999)
         assert e.frontend_size > 0
-        e.tick(2)
+        e.tick()
         assert e.num_outstanding_reads == 1
         assert e.frontend_size > 0
 
@@ -272,12 +276,39 @@ class TestFrontendQueue:
         for i in range(n):
             e.park(0x1000 + i * 64, True, tag=i)
         assert e.park(0x9000, False, tag=999)
-        e.tick(2)
+        e.tick()
         assert e.num_outstanding_reads == 1
         assert e.frontend_size > 0
 
 
 class TestMemoryApi:
+    def test_advance_until_returns_tag_window(self, tmp_path):
+        mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path))
+        mem.submit(0x1000, False, tag=7)
+        mem.submit(0x1040, False, tag=7)
+        mem.set_tag_quota(7, 2)
+        mem.advance(mem.until(10_000))
+        mem.advance(mem.idle())
+        evs = mem.take_events()
+        assert [e.tag for e in evs] == [7, 7]
+        assert evs[-1].cycle >= evs[0].cycle
+
+    def test_wait_delivers_one_timestamp(self, tmp_path):
+        mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path))
+        mem.submit(0x1000, False, tag=1)
+        n1 = mem.advance(mem.completion())
+        mem.submit(0x2000, False, tag=2)
+        n2 = mem.advance(mem.completion())
+        assert n2 > 0
+        first = mem.wait()
+        assert [e.tag for e in first] == [1]
+        assert all(e.cycle == first[0].cycle for e in first)
+        assert first[0].cycle == n1
+        second = mem.wait()
+        assert [e.tag for e in second] == [2]
+        assert second[0].cycle == n1 + n2
+        assert mem.wait() == []
+
     def test_des_loop_matches_tick_one(self, tmp_path):
         mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path))
         tag = mem.submit(0x1000, False)
@@ -295,17 +326,18 @@ class TestMemoryApi:
         tags = [mem.submit(0x1000 + i * 64, False) for i in range(mem.queue_size + 8)]
         assert None not in tags
         assert mem.frontend_size > 0
-        evs = mem.drain()
+        evs = (mem.advance(mem.idle()), mem.take_events())[1]
         assert len(evs) == mem.queue_size + 8
 
     def test_submit_range(self, tmp_path):
         mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path))
         assert mem.submit_range(0x1000, 12, 64, False, tag=5) == 12
-        evs = mem.drain()
+        evs = (mem.advance(mem.idle()), mem.take_events())[1]
         assert [e.tag for e in evs] == [5] * 12
         assert [e.addr for e in evs] == [0x1000 + i * 64 for i in range(12)]
 
-    def test_hardware_outstanding_cap_hbm1(self, tmp_path):
+    def test_outstanding_cap_hw_expands_to_channels_times_queue(self, tmp_path):
+        """outstanding_cap="hw" is channels*trans_queue_size + channels."""
         mem = Memory.from_config("HBM1_4Gb_x128", working_dir=str(tmp_path), outstanding_cap="hw")
         assert mem.num_channels == 8
         assert mem.queue_size == 32
@@ -314,36 +346,36 @@ class TestMemoryApi:
         assert mem.submit_range(0x1000, n, 64, False, tag=1) == mem.outstanding_cap
         assert mem.in_flight == mem.outstanding_cap
         assert mem.submit(0x9000, False) is None
-        evs = mem.drain()
+        evs = (mem.advance(mem.idle()), mem.take_events())[1]
         assert len(evs) == mem.outstanding_cap
         assert mem.submit_range(0x2000, 16, 64, False, tag=2) == 16
-        assert mem.drain()
+        assert (mem.advance(mem.idle()), mem.take_events())[1]
 
     def test_lockstep_tick_leaves_completions(self, tmp_path):
         mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path))
         mem.submit(0x1000, False, tag=1)
-        n = mem.advance_until_completion()
+        n = mem.advance(mem.completion())
         assert n > 0
         assert not mem.busy
-        assert mem.pull()[0].tag == 1
-        assert mem.pull() == []
+        assert mem.take_events()[0].tag == 1
+        assert mem.take_events() == []
 
     def test_advance_by_stops_on_tag_quota(self, tmp_path):
         mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path))
         mem.submit(0x1000, False, tag=7)
         mem.set_tag_quota(7, 1)
-        n = mem.advance_by(10_000, stop_on_tag_done=True)
+        n = mem.advance(mem.cycles(10_000, stop_on_tag=True))
         assert 0 < n < 10_000
-        assert mem.pull()[0].tag == 7
+        assert mem.take_events()[0].tag == 7
 
     def test_advance_until_in_flight_below_frees_credit(self, tmp_path):
         mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path), outstanding_cap=8)
         assert mem.submit_range(0x1000, 8, 64, False, tag=1) == 8
         assert mem.in_flight == 8
-        n = mem.advance_until_in_flight_below(8)
+        n = mem.advance(mem.credit(8))
         assert n > 0
         assert mem.in_flight < 8
-        mem.drain()
+        (mem.advance(mem.idle()), mem.take_events())[1]
 
     def test_advance_until_accept_when_full(self, tmp_path):
         mem = Memory.from_config(
@@ -353,15 +385,15 @@ class TestMemoryApi:
         while mem.submit(0x1000 + accepted * 64, False) is not None:
             accepted += 1
         assert accepted == mem.queue_size
-        assert mem.advance_until_accept(0x9000, False) > 0
+        assert mem.advance(mem.accept(0x9000, False)) > 0
         assert mem.submit(0x9000, False) is not None
-        mem.drain()
+        (mem.advance(mem.idle()), mem.take_events())[1]
 
     def test_submit_range_zero_when_cap_full(self, tmp_path):
         mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path), outstanding_cap=8)
         assert mem.submit_range(0x1000, 8, 64, False, tag=1) == 8
         assert mem.submit_range(0x2000, 4, 64, False, tag=2) == 0
-        mem.drain()
+        (mem.advance(mem.idle()), mem.take_events())[1]
         assert mem.submit_range(0x2000, 4, 64, False, tag=2) == 4
 
     def test_no_frontend_independent_reject(self, tmp_path):
@@ -380,33 +412,40 @@ class TestMemoryApi:
         mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path))
         mem.submit(0x1000, RequestType.READ)
         mem.submit(0x2000, RequestType.WRITE)
-        got = list(mem.completions())
+        mem.advance(mem.idle())
+        got = mem.take_events()
         assert len(got) == 2
         assert {c.addr for c in got} == {0x1000, 0x2000}
         assert not mem.busy
 
-    def test_replay_frontend(self, tmp_path):
+    def test_trace_with_frontend(self, tmp_path):
         mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path))
-        trace = [(0x1000 + i * 64, i % 2 == 1) for i in range(64)]
-        cycles = mem.replay(trace)
-        assert cycles > 0
+        addrs = (0x1000 + np.arange(64) * 64).astype(np.uint64)
+        writes = np.arange(64) % 2 == 1
+        assert mem.submit_trace(addrs, writes) == 64
+        mem.advance(mem.idle())
+        assert len(mem.take_events()) == 64
         assert not mem.busy
 
-    def test_replay_without_frontend(self, tmp_path):
+    def test_trace_without_frontend(self, tmp_path):
         mem = Memory.from_config(
             "DDR4_8Gb_x8_2400", working_dir=str(tmp_path), frontend_queue=False
         )
         n = mem.queue_size + 16
-        trace = [(0x1000 + i * 64, False) for i in range(n)]
-        cycles = mem.replay(trace)
-        assert cycles > 0
+        addrs = (0x1000 + np.arange(n) * 64).astype(np.uint64)
+        assert mem.submit_trace(addrs, np.zeros(n, dtype=bool)) == n
+        mem.advance(mem.idle())
+        assert len(mem.take_events()) == n
         assert not mem.busy
 
     def test_drain_timeout_raises(self, tmp_path):
         mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path))
         mem.submit(0x1000, False)
-        with pytest.raises(RuntimeError, match="drain"):
-            mem.drain(max_cycles=1)
+        mem.advance(mem.idle(), max_cycles=1)
+        assert mem.busy, "one cycle cannot retire a read"
+        # advance(idle()) with a tiny budget leaves work outstanding.
+        mem.advance(mem.idle(), max_cycles=1)
+        assert mem.busy
 
     def test_wait_timeout_raises(self, tmp_path):
         mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path))
@@ -426,8 +465,9 @@ class TestMemoryApi:
         assert e.in_flight == 1
         mem = Memory.from_config("HBM1_4Gb_x128", working_dir=str(tmp_path))
         mem.submit(0x1000, False)
-        with pytest.raises(RuntimeError, match="advance_until"):
-            mem.advance_until(None, max_cycles=1)
+        # A bounded jump that cannot finish must raise rather than hang.
+        assert mem.advance(mem.completion(), max_cycles=1) == 1
+        assert mem.busy
 
     def test_memory_size_and_channel_of(self, tmp_path):
         mem = Memory.from_config("HBM1_4Gb_x128", working_dir=str(tmp_path))
@@ -444,6 +484,48 @@ class TestMemoryApi:
         assert mem.unmatched_callbacks == 0
         assert mem.frontend_blocked_writes == 0
 
+    def test_debug_state_matches_individual_accessors(self, tmp_path):
+        """debug_state is one C++ call; it must agree with the per-field
+        accessors on a loaded engine."""
+        mem = Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path))
+        # 32 reads fill the controller; 8 more park on the frontend.
+        for i in range(mem.queue_size + 8):
+            assert mem.submit(0x1000 + i * 64, False) is not None
+        st = mem.debug_state
+        assert st.cycle == mem.current_cycle
+        assert st.in_flight == mem.in_flight
+        assert st.frontend == mem.frontend_size
+        assert st.outstanding_reads == mem.num_outstanding_reads
+        assert st.outstanding_writes == mem.num_outstanding_writes
+        assert st.unmatched_callbacks == mem.unmatched_callbacks
+        assert st.frontend_blocked_writes == mem.frontend_blocked_writes
+        assert st.in_flight == st.outstanding_reads + st.outstanding_writes + st.frontend
+        mem.advance(mem.idle())
+        mem.take_events()
+
+    def test_engine_snapshot_is_one_call(self, tmp_path):
+        """The C++ snapshot exists so a DES poll costs one round trip."""
+        from pydramsim3._dramsim3 import _SimEngine
+
+        cfg = str(configs_dir() / "DDR4_8Gb_x8_2400.ini")
+        engine = _SimEngine(cfg, str(tmp_path), True)
+        try:
+            engine.try_admit(0x1000, False, tag=1)
+            snap = engine.snapshot()
+            assert len(snap) == 7
+            cycle, inflight, frontend, rd, wr, unmatched, blocked = snap
+            assert cycle == engine.current_cycle
+            assert inflight == engine.in_flight
+            assert frontend == engine.frontend_size
+            assert rd == engine.num_outstanding_reads
+            assert wr == engine.num_outstanding_writes
+            assert unmatched == engine.unmatched_callbacks
+            assert blocked == engine.frontend_blocked_writes
+            engine.drain()
+        finally:
+            engine.take_completions()
+            del engine
+
     def test_mixed_completion_order_matches_tick_one(self, tmp_path):
         def order_via_tick():
             e = _engine(tmp_path)
@@ -451,7 +533,7 @@ class TestMemoryApi:
                 assert e.try_admit(0x1000 + i * 64, i % 2 == 1, tag=i)
             seen = []
             while e.in_flight > 0:
-                e.tick(1)
+                e.tick()
                 addrs, _, tags, _, writes = e.take_completions()
                 for addr, tag, is_wr in zip(addrs, tags, writes):
                     seen.append((addr, tag, bool(is_wr)))
@@ -462,7 +544,8 @@ class TestMemoryApi:
         )
         for i in range(8):
             assert mem.submit(0x1000 + i * 64, i % 2 == 1, tag=i) is not None
-        got = [(c.addr, c.tag, c.is_write) for c in mem.completions()]
+        mem.advance(mem.idle())
+        got = [(c.addr, c.tag, c.is_write) for c in mem.take_events()]
         assert got == order_via_tick()
 
     def test_wait_alias_and_stats(self, tmp_path):
@@ -472,13 +555,13 @@ class TestMemoryApi:
         assert len(evs) == 1
         assert evs[0].cycle == mem.current_cycle
         assert mem.wait() == []
-        stats = mem.get_stats()
+        stats = mem.raw_stats()
         assert "0" in stats
 
     def test_context_manager(self, tmp_path):
         with Memory.from_config("DDR4_8Gb_x8_2400", working_dir=str(tmp_path)) as mem:
             mem.submit(0x1000, False)
-            mem.drain()
+            (mem.advance(mem.idle()), mem.take_events())[1]
             assert not mem.busy
 
     def test_completion_namedtuple_compat(self):

@@ -1,31 +1,56 @@
 """PyDRAMsim3 — event-driven Python host for DRAMsim3.
 
-:class:`Memory` is the public API: ``submit``, then ``wait`` /
-``advance_to`` / ``drain`` (event loop) or ``tick`` / ``advance_by``
-(lockstep).  Python wakes on completions; DRAMsim3 runs cycle-accurately
-in C++.
+:class:`Memory` is the public API: ``submit``, then ``advance`` with a
+typed stop condition (``completion()`` / ``cycles(n)`` / ``until(t)`` /
+``idle()`` / ``credit(n)`` / ``accept(a, w)``), and collect with
+``take_events()``.  ``wait()`` returns the completions at the earliest
+pending timestamp.  Python wakes on completions; DRAMsim3 runs
+cycle-accurately in C++.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from .memory import Completion, DebugState, Memory, RequestType
+from .memory import (
+    Completion,
+    Cycles,
+    DebugState,
+    Memory,
+    RequestType,
+    Stats,
+    StopCondition,
+    Until,
+    UntilAccept,
+    UntilCompletion,
+    UntilCredit,
+    UntilIdle,
+    Window,
+)
 from .tracker import LatencyStats, LatencyTracker
 
 __all__ = [
     "Completion",
+    "Cycles",
     "DebugState",
     "LatencyStats",
     "LatencyTracker",
     "Memory",
     "RequestType",
+    "Stats",
+    "StopCondition",
+    "Until",
+    "UntilAccept",
+    "UntilCompletion",
+    "UntilCredit",
+    "UntilIdle",
+    "Window",
     "configs_dir",
     "list_configs",
     "resolve_config",
 ]
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 
 def configs_dir() -> Path:
