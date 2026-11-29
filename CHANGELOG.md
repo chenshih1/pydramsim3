@@ -93,6 +93,12 @@ site.  See the *Removed* section below before upgrading.
 
 ### Changed
 
+- CI: the Python matrix is now 3.10–3.13.  `ubuntu-latest` is Ubuntu 26.04,
+  which no longer ships 3.8/3.9, and both are EOL upstream.  The package
+  still declares `requires-python >= 3.8`; re-add those versions on an older
+  runner image if the floor needs coverage again.  The sdist smoke test now
+  exercises the 0.6 API (`submit_trace` / `advance(idle())` / `stats()`) and
+  asserts the packaged `__version__`.
 - `outstanding_cap` accepts a `Window` enum (`Window.HARDWARE`,
   `Window.UNBOUNDED`) and validates its input.  `1.5` used to be truncated
   to 1 and `True` to 1, both silently; unknown strings raised a bare

@@ -12,7 +12,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13"]
+        # 3.8 and 3.9 are not available on the current ubuntu-latest image
+        # (Ubuntu 26.04), and upstream support for them is EOL.  The package
+        # still declares >=3.8; add them back on an older runner image if
+        # that floor ever needs CI coverage again.
+        python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,7 +42,6 @@ jobs:
       - name: Install tooling
         run: |
           pip install -e ".[test]"
-          pip install mypy
       - name: Lint
         run: ruff check src/ tests/ examples/ benchmarks/
       - name: Format check
@@ -71,13 +74,21 @@ jobs:
           import tempfile
           import numpy as np
           import pydramsim3
+          from pydramsim3 import Window
+          assert pydramsim3.__version__ == "0.6.0", pydramsim3.__version__
           mem = pydramsim3.Memory.from_config(
-              "DDR4_8Gb_x8_2400", working_dir=tempfile.mkdtemp())
+              "DDR4_8Gb_x8_2400", working_dir=tempfile.mkdtemp(),
+              outstanding_cap=Window.HARDWARE)
           addrs = (0x1000 + np.arange(100) * 64).astype(np.uint64)
           writes = np.arange(100) % 2 == 1
-          cycles = mem.run_trace(addrs, writes)
-          assert cycles > 0 and mem.num_outstanding == 0
-          print("sdist install OK:", cycles, "cycles")
+          mem.submit_trace(addrs, writes)
+          mem.advance(mem.idle())
+          events = mem.take_events()
+          assert len(events) == 100
+          assert mem.in_flight == 0
+          stats = mem.stats()
+          assert stats.bandwidth > 0
+          print("sdist install OK:", stats.bandwidth, "GB/s")
           EOF
       - name: Size check
         run: |
